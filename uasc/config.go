@@ -49,6 +49,11 @@ type Config struct {
 	// Used to encrypt the message chunks in the OpenSecureChannel phase.
 	RemoteCertificate []byte
 
+	// VerifyServerCertificate validates the server certificate received during
+	// OpenSecureChannel and CreateSession. When set, verification failures are
+	// returned to the caller.
+	VerifyServerCertificate func([]byte) error
+
 	// RequestIDSeed is the initial value for RequestID counter in each new SecureChannel
 	RequestIDSeed uint32
 

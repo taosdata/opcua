@@ -824,10 +824,8 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 			return err
 		}
 
-		err := c.SecureChannel().VerifySessionSignature(res.ServerCertificate, nonce, res.ServerSignature.Signature)
-		if err != nil {
-			log.Printf("error verifying session signature: %s", err)
-			return nil
+		if err := c.verifyCreateSessionResponse(res, nonce); err != nil {
+			return err
 		}
 
 		// Ensure we have a valid identity token that the server will accept before trying to activate a session
@@ -857,6 +855,23 @@ func (c *Client) CreateSession(ctx context.Context, cfg *uasc.SessionConfig) (*S
 		return nil
 	})
 	return s, err
+}
+
+func (c *Client) verifyCreateSessionResponse(res *ua.CreateSessionResponse, nonce []byte) error {
+	verify := c.cfg.sechan.VerifyServerCertificate
+	if verify != nil {
+		if err := verify(res.ServerCertificate); err != nil {
+			return err
+		}
+	}
+
+	if err := c.SecureChannel().VerifySessionSignature(res.ServerCertificate, nonce, res.ServerSignature.Signature); err != nil {
+		if verify != nil {
+			return err
+		}
+		log.Printf("error verifying session signature: %s", err)
+	}
+	return nil
 }
 
 const defaultAnonymousPolicyID = "Anonymous"
