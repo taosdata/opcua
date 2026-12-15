@@ -168,6 +168,15 @@ func RemoteCertificate(cert []byte) Option {
 	}
 }
 
+// VerifyServerCertificate verifies the certificate received from the server
+// during OpenSecureChannel and CreateSession.
+func VerifyServerCertificate(verify func([]byte) error) Option {
+	return func(cfg *Config) error {
+		cfg.sechan.VerifyServerCertificate = verify
+		return nil
+	}
+}
+
 // RemoteCertificateFile sets the server certificate from the file
 // in PEM or DER encoding.
 func RemoteCertificateFile(filename string) Option {

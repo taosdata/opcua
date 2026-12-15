@@ -419,6 +419,10 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 			return nil, errors.Errorf("sechan: invalid state. openingInstance is nil.")
 		}
 
+		if err := s.verifyServerCertificate(m.SecurityPolicyURI, m.AsymmetricSecurityHeader.SenderCertificate); err != nil {
+			return nil, err
+		}
+
 		if m.SecurityPolicyURI != ua.SecurityPolicyURINone {
 			s.cfg.RemoteCertificate = m.AsymmetricSecurityHeader.SenderCertificate
 			debug.Printf("uasc %d: setting securityPolicy to %s", s.c.ID(), m.SecurityPolicyURI)
@@ -448,6 +452,16 @@ func (s *SecureChannel) readChunk() (*MessageChunk, error) {
 	m.Data = m.Data[n:]
 
 	return m, nil
+}
+
+func (s *SecureChannel) verifyServerCertificate(policyURI string, certificate []byte) error {
+	if s.cfg.VerifyServerCertificate == nil {
+		return nil
+	}
+	if policyURI != s.cfg.SecurityPolicyURI || policyURI == ua.SecurityPolicyURINone {
+		return ua.StatusBadSecurityPolicyRejected
+	}
+	return s.cfg.VerifyServerCertificate(certificate)
 }
 
 // verifyAndDecrypt verifies and optionally decrypts a message. if `instance` is given, then it will only use that

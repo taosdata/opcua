@@ -98,6 +98,42 @@ func TestRenewalReportsError(t *testing.T) {
 	}
 }
 
+func TestVerifyServerCertificate(t *testing.T) {
+	certificate := []byte("server certificate")
+	called := 0
+	verifyErr := fmt.Errorf("untrusted server certificate")
+	channel := &SecureChannel{
+		cfg: &Config{
+			SecurityPolicyURI: ua.SecurityPolicyURIBasic256Sha256,
+			VerifyServerCertificate: func(got []byte) error {
+				called++
+				if string(got) != string(certificate) {
+					t.Fatalf("verified certificate %q, want %q", got, certificate)
+				}
+				return verifyErr
+			},
+		},
+	}
+
+	if err := channel.verifyServerCertificate(ua.SecurityPolicyURIBasic256Sha256, certificate); err != verifyErr {
+		t.Fatalf("verifyServerCertificate() error = %v, want %v", err, verifyErr)
+	}
+	if called != 1 {
+		t.Fatalf("certificate verifier called %d times, want 1", called)
+	}
+	if err := channel.verifyServerCertificate(ua.SecurityPolicyURINone, certificate); err != ua.StatusBadSecurityPolicyRejected {
+		t.Fatalf("verifyServerCertificate() error = %v, want %v", err, ua.StatusBadSecurityPolicyRejected)
+	}
+	if called != 1 {
+		t.Fatalf("certificate verifier called %d times after policy rejection, want 1", called)
+	}
+
+	legacy := &SecureChannel{cfg: &Config{}}
+	if err := legacy.verifyServerCertificate(ua.SecurityPolicyURINone, certificate); err != nil {
+		t.Fatalf("legacy verifyServerCertificate() error = %v, want nil", err)
+	}
+}
+
 func TestNewRequestMessage(t *testing.T) {
 	fixedTime := func() time.Time { return time.Date(2019, 1, 1, 12, 13, 14, 0, time.UTC) }
 

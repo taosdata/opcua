@@ -2,13 +2,63 @@ package opcua
 
 import (
 	"context"
+	"crypto/rsa"
+	"errors"
 	"testing"
 
 	"github.com/pascaldekloe/goe/verify"
 
 	"github.com/gopcua/opcua/id"
 	"github.com/gopcua/opcua/ua"
+	"github.com/gopcua/opcua/uacp"
+	"github.com/gopcua/opcua/uasc"
 )
+
+func TestVerifyCreateSessionResponse(t *testing.T) {
+	serverCertificate := []byte("certificate from CreateSession")
+	seenCertificate := []byte(nil)
+	verifyErr := errors.New("server certificate rejected")
+	client := &Client{
+		cfg: &Config{
+			sechan: &uasc.Config{
+				VerifyServerCertificate: func(certificate []byte) error {
+					seenCertificate = append([]byte(nil), certificate...)
+					return nil
+				},
+			},
+		},
+	}
+	secureChannel, err := uasc.NewSecureChannel("", &uacp.Conn{}, &uasc.Config{
+		SecurityMode:      ua.MessageSecurityModeSign,
+		SecurityPolicyURI: ua.SecurityPolicyURIBasic256Sha256,
+		LocalKey:          &rsa.PrivateKey{},
+	}, make(chan error))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.atomicSechan.Store(secureChannel)
+	response := &ua.CreateSessionResponse{
+		ServerCertificate: serverCertificate,
+		ServerSignature:   &ua.SignatureData{Signature: []byte("invalid signature")},
+	}
+
+	if err := client.verifyCreateSessionResponse(response, []byte("nonce")); err == nil {
+		t.Fatal("verifyCreateSessionResponse() succeeded with an invalid session signature")
+	}
+	if string(seenCertificate) != string(serverCertificate) {
+		t.Fatalf("verified certificate %q, want CreateSession certificate %q", seenCertificate, serverCertificate)
+	}
+
+	client.cfg.sechan.VerifyServerCertificate = func([]byte) error { return verifyErr }
+	if err := client.verifyCreateSessionResponse(response, []byte("nonce")); !errors.Is(err, verifyErr) {
+		t.Fatalf("verifyCreateSessionResponse() error = %v, want %v", err, verifyErr)
+	}
+
+	client.cfg.sechan.VerifyServerCertificate = nil
+	if err := client.verifyCreateSessionResponse(response, []byte("nonce")); err != nil {
+		t.Fatalf("legacy verifyCreateSessionResponse() error = %v, want nil", err)
+	}
+}
 
 func TestClient_Send_DoesNotPanicWhenDisconnected(t *testing.T) {
 	c, err := NewClient("opc.tcp://example.com:4840")
