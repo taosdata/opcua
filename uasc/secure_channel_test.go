@@ -98,6 +98,37 @@ func TestRenewalReportsError(t *testing.T) {
 	}
 }
 
+func TestCanceledPublishPreservesSequenceNumber(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	channel := &SecureChannel{
+		cfg:      &Config{},
+		handlers: make(map[uint32]chan *response),
+		time: func() time.Time {
+			cancel()
+			return time.Now()
+		},
+	}
+	instance := newChannelInstance(channel)
+	instance.maxBodySize = 1024
+	instance.sequenceNumber = math.MaxUint32 - 1023
+
+	if _, err := channel.sendAsyncWithTimeout(ctx, &ua.PublishRequest{}, 1, instance, nil, true, time.Second); err != context.Canceled {
+		t.Fatalf("send PublishRequest: got %v, want %v", err, context.Canceled)
+	}
+	if len(channel.handlers) != 0 {
+		t.Fatal("canceled request still has a response handler")
+	}
+
+	message, err := instance.newRequestMessage(&ua.DeleteSubscriptionsRequest{}, 2, nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := message.SequenceHeader.SequenceNumber; got != 1 {
+		t.Fatalf("DeleteSubscriptionsRequest sequence number = %d, want 1", got)
+	}
+}
+
 func TestNewRequestMessage(t *testing.T) {
 	fixedTime := func() time.Time { return time.Date(2019, 1, 1, 12, 13, 14, 0, time.UTC) }
 

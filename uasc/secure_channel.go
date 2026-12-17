@@ -815,6 +815,14 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	instance.Lock()
 	defer instance.Unlock()
 
+	previousSequence := instance.sequenceNumber
+	writeStarted := false
+	defer func() {
+		if sendErr != nil && !writeStarted {
+			instance.sequenceNumber = previousSequence
+		}
+	}()
+
 	m, err := instance.newRequestMessage(req, reqID, authToken, timeout)
 	if err != nil {
 		return nil, err
@@ -864,6 +872,7 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 		}
 
 		// send the message
+		writeStarted = true
 		var n int
 		if n, err = s.c.Write(chunk); err != nil {
 			return nil, err
