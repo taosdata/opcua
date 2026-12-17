@@ -3,7 +3,6 @@ package opcua
 import (
 	"context"
 	"io"
-	"log"
 	"math"
 	"time"
 
@@ -72,7 +71,12 @@ func (c *Client) Subscribe(ctx context.Context, params *SubscriptionParameters, 
 
 	c.subs[sub.SubscriptionID] = sub
 	c.updatePublishTimeout_NeedsSubMuxRLock()
-	c.resumeSubscriptions(ctx)
+	// The connection monitor controls publishing during subscription recovery.
+	c.publishMu.Lock()
+	if c.State() == Connected {
+		c.setPublishStateLocked(false)
+	}
+	c.publishMu.Unlock()
 	return sub, nil
 }
 
@@ -159,7 +163,7 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 			err = validateReplay(message, sub.nextSeq)
 		}
 		if err != nil {
-			log.Printf("ERROR OPC UA Republish failed while restoring subscription %d at sequence %d: %v", sub.SubscriptionID, sub.nextSeq, err)
+			debug.Printf("OPC UA Republish failed while restoring subscription %d at sequence %d: %v", sub.SubscriptionID, sub.nextSeq, err)
 			return err
 		}
 		notifyCtx, cancel := context.WithTimeout(ctx, c.cfg.sechan.RequestTimeout)
@@ -260,12 +264,17 @@ func (c *Client) resumeSubscriptions(_ context.Context) {
 
 func (c *Client) setPublishState(paused bool) {
 	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	c.setPublishStateLocked(paused)
+}
+
+// setPublishStateLocked updates the loop and wakes it while publishMu is held.
+func (c *Client) setPublishStateLocked(paused bool) {
 	c.publishPaused = paused
 	if paused && c.publishCancel != nil {
 		c.publishCancel()
 	}
 	c.publishGeneration++
-	c.publishMu.Unlock()
 	select {
 	case c.publishWake <- struct{}{}:
 	default:
@@ -279,10 +288,14 @@ func (c *Client) monitorSubscriptions(ctx context.Context) {
 	dlog := debug.NewPrefixLogger("sub: ")
 	defer dlog.Print("done")
 
+	var lastResponse time.Time
+	var lastGeneration uint64
+	var lastSession *Session
 	for {
 		c.publishMu.Lock()
 		if c.publishPaused {
 			c.publishMu.Unlock()
+			lastResponse = time.Time{}
 			c.resetPublishFailures()
 			select {
 			case <-ctx.Done():
@@ -292,10 +305,33 @@ func (c *Client) monitorSubscriptions(ctx context.Context) {
 			}
 		}
 		generation := c.publishGeneration
+		session := c.Session()
 		requestCtx, cancel := context.WithCancel(ctx)
 		c.publishCancel = cancel
 		c.publishMu.Unlock()
-		err := c.publish(requestCtx, ctx)
+
+		if lastResponse.IsZero() || lastGeneration != generation || lastSession != session {
+			lastResponse = time.Now()
+			lastGeneration, lastSession = generation, session
+			c.resetPublishFailures()
+		}
+		deadline := lastResponse.Add(c.publishStallTimeout())
+		res, err := c.awaitPublishResponse(requestCtx, deadline, c.sendPublishRequest)
+		if err == errPublishStalled {
+			if c.markPublishStalled(session, generation) {
+				debug.Printf("OPC UA Publish stalled after %s without a response (auto reconnect: %t)", time.Since(lastResponse), c.cfg.sechan.AutoReconnect)
+			} else {
+				err = nil
+			}
+		} else if requestCtx.Err() == nil {
+			valid := err == nil && validPublishResponse(res)
+			err = c.handlePublishResult(requestCtx, ctx, res, err)
+			if valid {
+				// Time spent delivering or recovering a received response is
+				// local work. Start waiting for server progress again afterward.
+				lastResponse = time.Now()
+			}
+		}
 		cancel()
 		if ctx.Err() != nil {
 			return
@@ -321,7 +357,7 @@ func (c *Client) resetPublishFailures() {
 	c.publishFailures = 0
 }
 
-func (c *Client) publishFailure(err error) error {
+func (c *Client) publishFailure(err error) {
 	c.publishFailures++
 	if err == ua.StatusBadTimeout {
 		c.publishTimeouts++
@@ -330,15 +366,58 @@ func (c *Client) publishFailure(err error) error {
 	}
 	if now := time.Now(); !now.Before(c.nextPublishWarn) {
 		c.nextPublishWarn = now.Add(time.Minute)
-		log.Printf("WARN OPC UA Publish failed after %d consecutive failures (timeout %s): %v", c.publishFailures, c.publishTimeout(), err)
+		debug.Printf("OPC UA Publish failed after %d consecutive failures (timeout %s): %v", c.publishFailures, c.publishTimeout(), err)
 	}
-	if c.publishFailures < 3 && err != ua.StatusBadTooManyPublishRequests {
-		return nil
+}
+
+func (c *Client) publishStallTimeout() time.Duration {
+	// The retry margin also covers the secure channel's response leniency.
+	const retryMargin = 10 * time.Second
+	const minimum = time.Minute
+	timeout := c.publishTimeout() + retryMargin
+	if timeout < minimum {
+		return minimum
 	}
-	log.Printf("ERROR OPC UA Publish stalled after %d consecutive failures; stopping this session (auto reconnect: %t): %v", c.publishFailures, c.cfg.sechan.AutoReconnect, err)
-	c.stalledSession.Store(c.Session())
+	return timeout
+}
+
+func (c *Client) awaitPublishResponse(ctx context.Context, deadline time.Time, send func(context.Context) (*ua.PublishResponse, error)) (*ua.PublishResponse, error) {
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	res, err := send(waitCtx)
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	switch err {
+	case ua.StatusBadTooManyPublishRequests:
+		c.publishFailure(err)
+		// Give the server's outstanding request time to complete.
+		if waitErr := waitForPublishRetry(waitCtx, time.Second); waitErr != nil {
+			err = waitErr
+		}
+	case ua.StatusBadTimeout:
+		c.publishFailure(err)
+	}
+	if err == context.DeadlineExceeded && waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		c.publishFailure(ua.StatusBadTimeout)
+		return res, errPublishStalled
+	}
+	return res, err
+}
+
+func (c *Client) markPublishStalled(session *Session, generation uint64) bool {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	if c.publishGeneration != generation || session == nil || c.Session() != session {
+		return false
+	}
+	c.stalledSession.Store(session)
+	if c.Session() != session {
+		c.stalledSession.CompareAndSwap(session, nil)
+		return false
+	}
 	c.reportPublishError(errPublishStalled)
-	return errPublishStalled
+	return true
 }
 
 func (c *Client) reportPublishError(err error) {
@@ -348,20 +427,9 @@ func (c *Client) reportPublishError(err error) {
 	}
 }
 
-// publish sends a publish request and handles the response.
-func (c *Client) publish(ctx, monitorCtx context.Context) error {
+// handlePublishResult handles the response while the publish request context is active.
+func (c *Client) handlePublishResult(ctx, monitorCtx context.Context, res *ua.PublishResponse, err error) error {
 	dlog := debug.NewPrefixLogger("publish: ")
-
-	c.subMux.RLock()
-	dlog.Printf("pendingAcks=%s", debug.ToJSON(c.pendingAcks))
-	c.subMux.RUnlock()
-
-	// send the next publish request
-	// note that res contains data even if an error was returned
-	res, err := c.sendPublishRequest(ctx)
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	if err != ua.StatusBadTimeout && err != ua.StatusBadTooManyPublishRequests {
 		c.resetPublishFailures()
 	}
@@ -388,7 +456,7 @@ func (c *Client) publish(ctx, monitorCtx context.Context) error {
 		dlog.Printf("error: this should only happen when ACK'ing results: %s", err)
 
 	case err == ua.StatusBadTimeout || err == ua.StatusBadTooManyPublishRequests:
-		return c.publishFailure(err)
+		return nil
 
 	case err == ua.StatusBadNoSubscription:
 		// All subscriptions have been deleted, but the publishing loop is still running
@@ -415,10 +483,16 @@ func (c *Client) publish(ctx, monitorCtx context.Context) error {
 		return err
 
 	default:
-		if err := c.handlePublishResponse(ctx, res, c.republishMessage); isRepublishConnectionError(err) {
+		err := c.handlePublishResponse(ctx, res, c.republishMessage)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if isRepublishConnectionError(err) {
 			c.reportPublishError(err)
 			return err
 		}
+		// If Republish timed out, the undelivered sequence remains pending.
+		// The next successful Publish response can supply its availability again.
 	}
 	return nil
 }

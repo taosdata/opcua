@@ -134,9 +134,9 @@ type Client struct {
 	cfg *Config
 
 	// conn is the open connection
-	connMu  sync.Mutex
-	conn    *uacp.Conn
-	closing bool
+	connMu              sync.Mutex
+	conn                *uacp.Conn
+	transportGeneration uint64
 
 	// sechan is the open secure channel.
 	atomicSechan atomic.Value // *uasc.SecureChannel
@@ -305,6 +305,8 @@ func (c *Client) monitor(ctx context.Context) {
 		case err, ok := <-c.sechanErr:
 			if session := c.Session(); session != nil && c.stalledSession.Load() == session {
 				err = errPublishStalled
+			} else if err == errPublishStalled {
+				continue
 			}
 			stats.RecordError(err)
 
@@ -577,10 +579,16 @@ func (c *Client) monitor(ctx context.Context) {
 						// Assume that subsToRecreate and subsToRepublish have been
 						// populated in the previous step.
 
-						activeSubs = 0
+						// A previous pass may have resumed publishing for the healthy
+						// subscriptions. Unblock delivery before taking deliveryMu again.
+						c.pauseSubscriptions(ctx)
+						var retryRepublish []uint32
 						for _, subID := range subsToRepublish {
 							if err := c.republishSubscription(ctx, subID, availableSeqs[subID]); err != nil {
 								switch {
+								case errors.Is(err, errRepublishTimeout):
+									retryRepublish = append(retryRepublish, subID)
+									continue
 								case errors.Is(err, ua.StatusBadSessionIDInvalid), errors.Is(err, ua.StatusBadSessionClosed), errors.Is(err, ua.StatusBadSessionNotActivated):
 									action = recreateSession
 								case errors.Is(err, io.EOF), errors.Is(err, ua.StatusBadSecureChannelClosed), errors.Is(err, ua.StatusBadSecureChannelIDInvalid), errors.Is(err, ua.StatusBadServerNotConnected):
@@ -592,12 +600,11 @@ func (c *Client) monitor(ctx context.Context) {
 								dlog.Printf("republish of subscription %d failed", subID)
 								subsToRecreate = append(subsToRecreate, subID)
 							}
-							activeSubs++
 						}
 						if action != restoreSubscriptions {
 							continue
 						}
-						subsToRepublish = nil
+						subsToRepublish = retryRepublish
 
 						var retry []uint32
 						for _, subID := range subsToRecreate {
@@ -613,11 +620,11 @@ func (c *Client) monitor(ctx context.Context) {
 								}
 								continue
 							}
-							activeSubs++
 						}
 						subsToRecreate = retry
-						if len(retry) > 0 {
-							activeSubs = len(c.SubscriptionIDs()) - len(retry)
+						pending := len(retry) + len(retryRepublish)
+						if pending > 0 {
+							activeSubs = len(c.SubscriptionIDs()) - pending
 							if action == restoreSubscriptions && activeSubs > 0 {
 								c.resumeSubscriptions(ctx)
 							}
@@ -671,7 +678,10 @@ func (c *Client) monitor(ctx context.Context) {
 func (c *Client) Dial(ctx context.Context) error {
 	stats.Client().Add("Dial", 1)
 
-	if c.SecureChannel() != nil {
+	c.connMu.Lock()
+	generation, connected := c.transportGeneration, c.SecureChannel() != nil
+	c.connMu.Unlock()
+	if connected {
 		return errors.Errorf("secure channel already connected")
 	}
 
@@ -692,7 +702,7 @@ func (c *Client) Dial(ctx context.Context) error {
 		return err
 	}
 	c.connMu.Lock()
-	if c.closing || ctx.Err() != nil {
+	if generation != c.transportGeneration || c.SecureChannel() != nil || ctx.Err() != nil {
 		c.connMu.Unlock()
 		conn.Close()
 		sc.Close()
@@ -708,7 +718,10 @@ func (c *Client) Dial(ctx context.Context) error {
 func (c *Client) detachTransport(closing bool) (*uacp.Conn, *uasc.SecureChannel) {
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
-	c.closing = c.closing || closing
+	// A Dial that started before an explicit Close cannot attach its transport.
+	if closing {
+		c.transportGeneration++
+	}
 	conn, sc := c.conn, c.SecureChannel()
 	c.conn = nil
 	c.setSecureChannel(nil)
@@ -798,7 +811,10 @@ func (c *Client) Session() *Session {
 }
 
 func (c *Client) setSession(s *Session) {
-	c.atomicSession.Store(s)
+	previous, _ := c.atomicSession.Swap(s).(*Session)
+	if previous != nil && previous != s {
+		c.stalledSession.CompareAndSwap(previous, nil)
+	}
 	stats.Client().Add("Session", 1)
 }
 

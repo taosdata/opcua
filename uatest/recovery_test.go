@@ -53,6 +53,15 @@ func (server *recoveryServer) query(t *testing.T, command string) string {
 
 func startRecoveryClient(t *testing.T) (context.Context, *opcua.Client, *recoveryServer) {
 	t.Helper()
+	ctx, client, server := newRecoveryClient(t)
+	if err := client.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, client, server
+}
+
+func newRecoveryClient(t *testing.T) (context.Context, *opcua.Client, *recoveryServer) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -98,9 +107,6 @@ func startRecoveryClient(t *testing.T) (context.Context, *opcua.Client, *recover
 		opcua.RequestTimeout(time.Second),
 		opcua.SessionTimeout(30*time.Second))
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { client.Close(context.Background()) })
@@ -409,5 +415,108 @@ func TestSubscriptionRecoveryInFlightPublish(t *testing.T) {
 			server.command(t, "stats", "SESSIONS=1")
 			server.command(t, "subscriptions", "SUBSCRIPTIONS=1")
 		})
+	}
+}
+
+func TestConnectRetriesAfterInitialActivationFailure(t *testing.T) {
+	ctx, client, server := newRecoveryClient(t)
+	server.command(t, "reject_activate", "ARMED")
+	if err := client.Connect(ctx); err != ua.StatusBadIdentityTokenInvalid {
+		t.Fatalf("first Connect = %v, want StatusBadIdentityTokenInvalid", err)
+	}
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("second Connect: %v", err)
+	}
+	notifications := make(chan *opcua.PublishNotificationData, 8)
+	sub, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 100 * time.Millisecond}, notifications)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryMonitor(t, ctx, sub, 1001, 1)
+	recoveryValue(t, ctx, notifications, 1, time.Time{})
+}
+
+func TestPublishRecoversGapAfterRequestAndRepublishTimeouts(t *testing.T) {
+	ctx, client, server := startRecoveryClient(t)
+	notifications := make(chan *opcua.PublishNotificationData, 128)
+	sub, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 100 * time.Millisecond, MaxKeepAliveCount: 2}, notifications)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryMonitor(t, ctx, sub, 1001, 1)
+	recoveryValue(t, ctx, notifications, 1, time.Time{})
+	session := client.Session()
+	server.command(t, "gap_publish", "ARMED")
+	server.expect(t, "PUBLISH_DROPPED")
+	deadline := time.NewTimer(8 * time.Second)
+	defer deadline.Stop()
+	for {
+		if got := server.query(t, "gap_stats"); got == "REPUBLISH_ATTEMPTS=2 ACKED=True" {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("missing notification was not retried and acknowledged: %s", server.query(t, "gap_stats"))
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if client.Session() != session || client.State() != opcua.Connected {
+		t.Fatalf("Publish gap changed the session, state = %s", client.State())
+	}
+}
+
+func TestPublishContinuesAfterOneFlowControlResponse(t *testing.T) {
+	ctx, client, server := startRecoveryClient(t)
+	notifications := make(chan *opcua.PublishNotificationData, 128)
+	sub, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 100 * time.Millisecond}, notifications)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryMonitor(t, ctx, sub, 1001, 1)
+	recoveryValue(t, ctx, notifications, 1, time.Time{})
+	session := client.Session()
+	server.command(t, "throttle_publish", "ARMED")
+	server.expect(t, "PUBLISH_THROTTLED")
+	recoveryValue(t, ctx, notifications, 1, time.Now())
+	if client.Session() != session || client.State() != opcua.Connected {
+		t.Fatalf("flow control changed the session, state = %s", client.State())
+	}
+	server.command(t, "session_creations", "SESSION_CREATES=1")
+}
+
+func TestSubscriptionRecoveryRetryUnblocksPublishDelivery(t *testing.T) {
+	ctx, client, server := startRecoveryClient(t)
+	slowNotifications := make(chan *opcua.PublishNotificationData)
+	slow, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 100 * time.Millisecond}, slowNotifications)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveredNotifications := make(chan *opcua.PublishNotificationData, 8)
+	recovered, err := client.Subscribe(ctx, &opcua.SubscriptionParameters{Interval: 100 * time.Millisecond}, recoveredNotifications)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryMonitor(t, ctx, slow, 1001, 1)
+	recoveryMonitor(t, ctx, recovered, 1002, 2)
+	recoveryValue(t, ctx, slowNotifications, 1, time.Time{})
+	restartedAt := time.Now()
+	server.command(t, "restart_reject_items_always", "RESTARTED")
+	recoveryValue(t, ctx, slowNotifications, 1, restartedAt)
+
+	// Let the slow subscription's next delivery block during the retry window.
+	time.Sleep(400 * time.Millisecond)
+	server.command(t, "clear_item_fault", "ITEM_FAULT_CLEARED")
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for client.State() != opcua.Connected {
+		select {
+		case <-deadline.C:
+			t.Fatalf("blocked delivery prevented subscription recovery: %s", client.State())
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
