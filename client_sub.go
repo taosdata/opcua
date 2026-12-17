@@ -2,8 +2,8 @@ package opcua
 
 import (
 	"context"
-	"golang.org/x/exp/slices"
 	"io"
+	"log"
 	"math"
 	"time"
 
@@ -12,6 +12,7 @@ import (
 	"github.com/gopcua/opcua/stats"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uasc"
+	"golang.org/x/exp/slices"
 )
 
 // Subscribe creates a Subscription with given parameters.
@@ -158,7 +159,7 @@ func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, a
 			err = validateReplay(message, sub.nextSeq)
 		}
 		if err != nil {
-			c.cfg.sechan.PublishLogger.Errorf("OPC UA Republish failed while restoring subscription %d at sequence %d: %v", sub.SubscriptionID, sub.nextSeq, err)
+			log.Printf("ERROR OPC UA Republish failed while restoring subscription %d at sequence %d: %v", sub.SubscriptionID, sub.nextSeq, err)
 			return err
 		}
 		notifyCtx, cancel := context.WithTimeout(ctx, c.cfg.sechan.RequestTimeout)
@@ -329,12 +330,12 @@ func (c *Client) publishFailure(err error) error {
 	}
 	if now := time.Now(); !now.Before(c.nextPublishWarn) {
 		c.nextPublishWarn = now.Add(time.Minute)
-		c.cfg.sechan.PublishLogger.Warnf("OPC UA Publish failed after %d consecutive failures (timeout %s): %v", c.publishFailures, c.publishTimeout(), err)
+		log.Printf("WARN OPC UA Publish failed after %d consecutive failures (timeout %s): %v", c.publishFailures, c.publishTimeout(), err)
 	}
 	if c.publishFailures < 3 && err != ua.StatusBadTooManyPublishRequests {
 		return nil
 	}
-	c.cfg.sechan.PublishLogger.Errorf("OPC UA Publish stalled after %d consecutive failures; stopping this session (auto reconnect: %t): %v", c.publishFailures, c.cfg.sechan.AutoReconnect, err)
+	log.Printf("ERROR OPC UA Publish stalled after %d consecutive failures; stopping this session (auto reconnect: %t): %v", c.publishFailures, c.cfg.sechan.AutoReconnect, err)
 	c.stalledSession.Store(c.Session())
 	c.reportPublishError(errPublishStalled)
 	return errPublishStalled

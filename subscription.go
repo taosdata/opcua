@@ -3,6 +3,7 @@ package opcua
 import (
 	"context"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -522,7 +523,7 @@ func (s *Subscription) recreate_NeedsSubMuxLock(ctx context.Context) error {
 		go s.notifyWithTimeout(ctx, &PublishNotificationData{SubscriptionID: s.SubscriptionID, Error: status})
 	}
 	dlog.Printf("subscription successfully recreated")
-	s.c.cfg.sechan.PublishLogger.Infof("OPC UA subscription %d was recreated as %d with a Publish timeout of %s.", oldID, s.SubscriptionID, s.publishTimeout())
+	log.Printf("INFO OPC UA subscription %d was recreated as %d with a Publish timeout of %s.", oldID, s.SubscriptionID, s.publishTimeout())
 
 	return nil
 }

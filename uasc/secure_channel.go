@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"io"
+	"log"
 	"math"
 	"net"
 	"sync"
@@ -212,9 +213,9 @@ func (s *SecureChannel) dispatcher() {
 			if !ok {
 				if publish, late := resp.V.(*ua.PublishResponse); late && publish != nil {
 					stats.Subscription().Add("LatePublishResponses", 1)
-					if now := s.timeNow(); !now.Before(nextLateWarning) && s.cfg.PublishLogger != nil {
+					if now := s.timeNow(); !now.Before(nextLateWarning) {
 						nextLateWarning = now.Add(time.Minute)
-						s.cfg.PublishLogger.Warnf("OPC UA Publish response arrived after the client stopped waiting for request %d for subscription %d.", resp.ReqID, publish.SubscriptionID)
+						log.Printf("WARN OPC UA Publish response arrived after the client stopped waiting for request %d for subscription %d.", resp.ReqID, publish.SubscriptionID)
 					}
 				}
 				debug.Printf("uasc %d/%d: no handler for %T", s.c.ID(), resp.ReqID, resp.V)

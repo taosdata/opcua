@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"sort"
 
@@ -78,7 +79,7 @@ func (c *Client) handlePublishResponse(ctx context.Context, res *ua.PublishRespo
 		return ctx.Err()
 	}
 	if res == nil || res.NotificationMessage == nil || res.NotificationMessage.SequenceNumber == 0 {
-		c.cfg.sechan.PublishLogger.Errorf("OPC UA Publish returned a missing or invalid notification sequence.")
+		log.Print("ERROR OPC UA Publish returned a missing or invalid notification sequence.")
 		return ua.StatusBadUnexpectedError
 	}
 	c.subMux.RLock()
@@ -108,7 +109,7 @@ func (c *Client) recoverGap(ctx context.Context, sub *Subscription, count uint32
 	end := advanceSequence(start, count)
 	stats.Subscription().Add("SequenceGaps", 1)
 	stats.Subscription().Add("MissingNotifications", int64(count))
-	c.cfg.sechan.PublishLogger.Warnf("OPC UA subscription %d is missing %d notifications starting at sequence %d; checking the retransmission queue.", sub.SubscriptionID, count, start)
+	log.Printf("WARN OPC UA subscription %d is missing %d notifications starting at sequence %d; checking the retransmission queue.", sub.SubscriptionID, count, start)
 	var candidates []uint32
 	for _, seq := range available {
 		if seq != 0 && sequenceDistance(start, seq) < count {
@@ -134,7 +135,7 @@ func (c *Client) recoverGap(ctx context.Context, sub *Subscription, count uint32
 		}
 		if err != nil {
 			if isRepublishConnectionError(err) {
-				c.cfg.sechan.PublishLogger.Errorf("OPC UA Republish was interrupted for subscription %d at sequence %d: %v", sub.SubscriptionID, seq, err)
+				log.Printf("ERROR OPC UA Republish was interrupted for subscription %d at sequence %d: %v", sub.SubscriptionID, seq, err)
 				return err
 			}
 			c.skipMissing(sub, advanceSequence(seq, 1), err)
@@ -162,7 +163,7 @@ func (c *Client) skipMissing(sub *Subscription, until uint32, reason error) {
 		return
 	}
 	stats.Subscription().Add("UnrecoverableNotifications", int64(count))
-	c.cfg.sechan.PublishLogger.Errorf("OPC UA Republish could not recover %d notifications for subscription %d starting at sequence %d: %v", count, sub.SubscriptionID, sub.nextSeq, reason)
+	log.Printf("ERROR OPC UA Republish could not recover %d notifications for subscription %d starting at sequence %d: %v", count, sub.SubscriptionID, sub.nextSeq, reason)
 	sub.nextSeq = until
 	sub.deliveredParts = 0
 }
