@@ -134,7 +134,9 @@ type Client struct {
 	cfg *Config
 
 	// conn is the open connection
-	conn *uacp.Conn
+	connMu  sync.Mutex
+	conn    *uacp.Conn
+	closing bool
 
 	// sechan is the open secure channel.
 	atomicSechan atomic.Value // *uasc.SecureChannel
@@ -157,6 +159,12 @@ type Client struct {
 	publishPaused     bool
 	publishGeneration uint64
 	publishWake       chan struct{}
+	publishCancel     context.CancelFunc
+	stalledSession    atomic.Pointer[Session]
+	deliveryMu        sync.Mutex
+	publishFailures   int64
+	publishTimeouts   int64
+	nextPublishWarn   time.Time
 
 	// mcancel stops subscription publish loop
 	mcancel func()
@@ -295,6 +303,9 @@ func (c *Client) monitor(ctx context.Context) {
 			return
 
 		case err, ok := <-c.sechanErr:
+			if session := c.Session(); session != nil && c.stalledSession.Load() == session {
+				err = errPublishStalled
+			}
 			stats.RecordError(err)
 
 			// return if channel or connection is closed
@@ -339,7 +350,8 @@ func (c *Client) monitor(ctx context.Context) {
 				// the secure channel has been rejected by the server
 				action = createSecureChannel
 
-			case errors.Is(err, ua.StatusBadSessionIDInvalid):
+			case errors.Is(err, ua.StatusBadSessionIDInvalid), errors.Is(err, ua.StatusBadSessionClosed),
+				errors.Is(err, ua.StatusBadSessionNotActivated), errors.Is(err, errPublishStalled):
 				// the session has been rejected by the server
 				action = recreateSession
 
@@ -390,10 +402,12 @@ func (c *Client) monitor(ctx context.Context) {
 						// todo(fs): down.
 						//
 						// https://github.com/gopcua/opcua/pull/470
-						c.conn.Close()
-						if sc := c.SecureChannel(); sc != nil {
+						conn, sc := c.detachTransport(false)
+						if conn != nil {
+							conn.Close()
+						}
+						if sc != nil {
 							sc.Close()
-							c.setSecureChannel(nil)
 						}
 
 						c.setState(Reconnecting)
@@ -424,7 +438,7 @@ func (c *Client) monitor(ctx context.Context) {
 						c.setState(Reconnecting)
 
 						s := c.Session()
-						if s == nil {
+						if s == nil || c.stalledSession.Load() == s {
 							dlog.Printf("no session to restore")
 							action = recreateSession
 							continue
@@ -566,10 +580,22 @@ func (c *Client) monitor(ctx context.Context) {
 						activeSubs = 0
 						for _, subID := range subsToRepublish {
 							if err := c.republishSubscription(ctx, subID, availableSeqs[subID]); err != nil {
+								switch {
+								case errors.Is(err, ua.StatusBadSessionIDInvalid), errors.Is(err, ua.StatusBadSessionClosed), errors.Is(err, ua.StatusBadSessionNotActivated):
+									action = recreateSession
+								case errors.Is(err, io.EOF), errors.Is(err, ua.StatusBadSecureChannelClosed), errors.Is(err, ua.StatusBadSecureChannelIDInvalid), errors.Is(err, ua.StatusBadServerNotConnected):
+									action = createSecureChannel
+								}
+								if action != restoreSubscriptions {
+									break
+								}
 								dlog.Printf("republish of subscription %d failed", subID)
 								subsToRecreate = append(subsToRecreate, subID)
 							}
 							activeSubs++
+						}
+						if action != restoreSubscriptions {
+							continue
 						}
 						subsToRepublish = nil
 
@@ -624,6 +650,10 @@ func (c *Client) monitor(ctx context.Context) {
 			for len(c.sechanErr) > 0 {
 				<-c.sechanErr
 			}
+			if session := c.Session(); session != nil && c.stalledSession.Load() == session {
+				c.reportPublishError(errPublishStalled)
+				continue
+			}
 
 			switch {
 			case activeSubs > 0:
@@ -645,26 +675,44 @@ func (c *Client) Dial(ctx context.Context) error {
 		return errors.Errorf("secure channel already connected")
 	}
 
-	var err error
-	var d = NewDialer(c.cfg)
-	c.conn, err = d.Dial(ctx, c.endpointURL)
+	conn, err := NewDialer(c.cfg).Dial(ctx, c.endpointURL)
 	if err != nil {
 		return err
 	}
 
-	sc, err := uasc.NewSecureChannel(c.endpointURL, c.conn, c.cfg.sechan, c.sechanErr)
+	sc, err := uasc.NewSecureChannel(c.endpointURL, conn, c.cfg.sechan, c.sechanErr)
 	if err != nil {
-		c.conn.Close()
+		conn.Close()
 		return err
 	}
 
 	if err := sc.Open(ctx); err != nil {
-		c.conn.Close()
+		conn.Close()
+		sc.Close()
 		return err
 	}
+	c.connMu.Lock()
+	if c.closing || ctx.Err() != nil {
+		c.connMu.Unlock()
+		conn.Close()
+		sc.Close()
+		return ua.StatusBadConnectionClosed
+	}
+	c.conn = conn
 	c.setSecureChannel(sc)
+	c.connMu.Unlock()
 
 	return nil
+}
+
+func (c *Client) detachTransport(closing bool) (*uacp.Conn, *uasc.SecureChannel) {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	c.closing = c.closing || closing
+	conn, sc := c.conn, c.SecureChannel()
+	c.conn = nil
+	c.setSecureChannel(nil)
+	return conn, sc
 }
 
 // Close closes the session and the secure channel.
@@ -679,9 +727,9 @@ func (c *Client) Close(ctx context.Context) error {
 	if c.mcancel != nil {
 		c.mcancel()
 	}
-	if sc := c.SecureChannel(); sc != nil {
+	conn, sc := c.detachTransport(true)
+	if sc != nil {
 		sc.Close()
-		c.setSecureChannel(nil)
 	}
 
 	// https://github.com/gopcua/opcua/pull/462
@@ -694,8 +742,8 @@ func (c *Client) Close(ctx context.Context) error {
 
 	// close the connection but ignore the error since there isn't
 	// anything we can do about it anyway
-	if c.conn != nil {
-		c.conn.Close()
+	if conn != nil {
+		conn.Close()
 	}
 
 	return nil

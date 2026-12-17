@@ -35,8 +35,9 @@ type Subscription struct {
 	params                    *SubscriptionParameters
 	items                     map[uint32]*monitoredItem
 	itemsMu                   sync.Mutex
-	lastSeq                   uint32
+	done                      chan struct{}
 	nextSeq                   uint32
+	deliveredParts            int
 	c                         *Client
 }
 
@@ -302,21 +303,35 @@ func (s *Subscription) SetTriggering(ctx context.Context, triggeringItemID uint3
 }
 
 func (s *Subscription) publishTimeout() time.Duration {
-	timeout := time.Duration(s.RevisedMaxKeepAliveCount) * s.RevisedPublishingInterval // expected keepalive interval
-	if timeout > uasc.MaxTimeout {
+	// Allow half a keep-alive period of headroom. The same timeout becomes
+	// the request's timeoutHint. Check the duration before multiplying.
+	count := time.Duration(s.RevisedMaxKeepAliveCount)
+	interval := s.RevisedPublishingInterval
+	if count > 0 && interval > uasc.MaxTimeout/count {
 		return uasc.MaxTimeout
 	}
+	keepAlive := count * interval
+	timeout := keepAlive + keepAlive/2
 	if timeout < s.c.cfg.sechan.RequestTimeout {
-		return s.c.cfg.sechan.RequestTimeout
+		timeout = s.c.cfg.sechan.RequestTimeout
+	}
+	if timeout > uasc.MaxTimeout {
+		return uasc.MaxTimeout
 	}
 	return timeout
 }
 
-func (s *Subscription) notify(ctx context.Context, data *PublishNotificationData) {
+func (s *Subscription) notify(ctx context.Context, data *PublishNotificationData) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	select {
 	case <-ctx.Done():
-		return
+		return ctx.Err()
+	case <-s.done:
+		return context.Canceled
 	case s.Notifs <- data:
+		return nil
 	}
 }
 
@@ -437,13 +452,15 @@ func (s *Subscription) recreate_NeedsSubMuxLock(ctx context.Context) error {
 	dlog.Printf("recreated as subscription %d", res.SubscriptionID)
 	dlog.SetPrefix(fmt.Sprintf("sub %d: recreate: ", res.SubscriptionID))
 
-	delete(s.c.subs, s.SubscriptionID)
+	oldID := s.SubscriptionID
+	s.c.dropAcks_NeedsSubMuxLock(oldID)
+	delete(s.c.subs, oldID)
 	s.SubscriptionID = res.SubscriptionID
-	s.RevisedPublishingInterval = time.Duration(res.RevisedPublishingInterval) * time.Millisecond
+	s.RevisedPublishingInterval = time.Duration(res.RevisedPublishingInterval * float64(time.Millisecond))
 	s.RevisedLifetimeCount = res.RevisedLifetimeCount
 	s.RevisedMaxKeepAliveCount = res.RevisedMaxKeepAliveCount
-	s.lastSeq = 0
 	s.nextSeq = 1
+	s.deliveredParts = 0
 
 	if err := s.c.registerSubscription_NeedsSubMuxLock(s); err != nil {
 		return err
@@ -505,6 +522,7 @@ func (s *Subscription) recreate_NeedsSubMuxLock(ctx context.Context) error {
 		go s.notifyWithTimeout(ctx, &PublishNotificationData{SubscriptionID: s.SubscriptionID, Error: status})
 	}
 	dlog.Printf("subscription successfully recreated")
+	s.c.cfg.sechan.PublishLogger.Infof("OPC UA subscription %d was recreated as %d with a Publish timeout of %s.", oldID, s.SubscriptionID, s.publishTimeout())
 
 	return nil
 }

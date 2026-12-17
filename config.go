@@ -26,6 +26,7 @@ import (
 // to establish a secure channel.
 func DefaultClientConfig() *uasc.Config {
 	return &uasc.Config{
+		PublishLogger:     standardPublishLogger{},
 		SecurityPolicyURI: ua.SecurityPolicyURINone,
 		SecurityMode:      ua.MessageSecurityModeNone,
 		Lifetime:          uint32(time.Hour / time.Millisecond),
@@ -84,6 +85,31 @@ func ApplyConfig(opts ...Option) (*Config, error) {
 
 // Option is an option function type to modify the configuration.
 type Option func(*Config) error
+
+type standardPublishLogger struct{}
+
+func (standardPublishLogger) Infof(format string, args ...interface{}) {
+	log.Printf("INFO "+format, args...)
+}
+
+func (standardPublishLogger) Warnf(format string, args ...interface{}) {
+	log.Printf("WARN "+format, args...)
+}
+
+func (standardPublishLogger) Errorf(format string, args ...interface{}) {
+	log.Printf("ERROR "+format, args...)
+}
+
+// PublishLogger sets the logger for Publish and Republish diagnostics.
+// A nil logger uses the standard logger. The logger may be called concurrently.
+func PublishLogger(logger uasc.PublishLogger) Option {
+	return func(cfg *Config) error {
+		if logger != nil {
+			cfg.sechan.PublishLogger = logger
+		}
+		return nil
+	}
+}
 
 // ApplicationName sets the application name in the session configuration.
 func ApplicationName(s string) Option {
