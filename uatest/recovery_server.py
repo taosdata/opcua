@@ -17,15 +17,31 @@ original_create_session = InternalSession.create_session
 original_activate = InternalSession.activate_session
 original_close = InternalSession.close_session
 original_republish = InternalSubscription.republish
+original_publish_ack = InternalSubscription.publish
 original_publish_response = UaProcessor.forward_publish_response
 rejected_session = None
 session_creations = 0
 item_rejections = 0
 pending_publish = set()
+missing_sequence = None
+gap_republish_attempts = 0
+gap_acknowledged = False
 
 
 async def publish_response(processor, result, request):
-    global fault
+    global fault, missing_sequence
+    if fault == "gap_publish" and result.NotificationMessage.NotificationData:
+        fault = ""
+        missing_sequence = result.NotificationMessage.SequenceNumber
+        print("PUBLISH_DROPPED", flush=True)
+        return
+    if fault == "throttle_publish":
+        fault = ""
+        response = ua.PublishResponse()
+        response.ResponseHeader.ServiceResult = ua.StatusCode(ua.StatusCodes.BadTooManyPublishRequests)
+        processor.send_response(request.requesthdr.RequestHandle, request.seqhdr, response)
+        print("PUBLISH_THROTTLED", flush=True)
+        return
     if fault in ("hold_publish", "hold_publish_error"):
         fail = fault == "hold_publish_error"
         fault = ""
@@ -45,8 +61,23 @@ async def publish_response(processor, result, request):
     await original_publish_response(processor, result, request)
 
 
+def publish_ack(subscription, acknowledgements):
+    global gap_acknowledged
+    acknowledgements = list(acknowledgements)
+    if missing_sequence in acknowledgements:
+        gap_acknowledged = True
+    return original_publish_ack(subscription, acknowledgements)
+
+
 def republish(subscription, sequence):
-    global fault
+    global fault, gap_republish_attempts
+    if sequence == missing_sequence:
+        gap_republish_attempts += 1
+        if gap_republish_attempts == 1:
+            raise UaStatusCodeError(ua.StatusCodes.BadTimeout)
+        result = subscription._not_acknowledged_results.get(sequence)
+        if result is not None:
+            return result.NotificationMessage
     if fault == "republish_notification":
         fault = ""
         message = ua.NotificationMessage()
@@ -134,6 +165,7 @@ InternalSession.create_session = create_session
 InternalSession.activate_session = activate_session
 InternalSession.close_session = close_session
 InternalSubscription.republish = republish
+InternalSubscription.publish = publish_ack
 UaProcessor.forward_publish_response = publish_response
 
 
@@ -187,7 +219,7 @@ async def main():
                 elif command == "release":
                     release.set()
                     print("RELEASED", flush=True)
-                elif command in ("hold_publish", "hold_publish_error"):
+                elif command in ("hold_publish", "hold_publish_error", "reject_activate", "gap_publish", "throttle_publish"):
                     release.clear()
                     fault = command
                     print("ARMED", flush=True)
@@ -198,6 +230,8 @@ async def main():
                     print(f"SESSIONS={len(server.iserver._external_sessions)}", flush=True)
                 elif command == "session_creations":
                     print(f"SESSION_CREATES={session_creations}", flush=True)
+                elif command == "gap_stats":
+                    print(f"REPUBLISH_ATTEMPTS={gap_republish_attempts} ACKED={gap_acknowledged}", flush=True)
                 elif command == "item_rejections":
                     print(f"ITEM_REJECTIONS={item_rejections}", flush=True)
                 elif command == "subscriptions":

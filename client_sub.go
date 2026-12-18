@@ -3,7 +3,7 @@ package opcua
 import (
 	"context"
 	"io"
-	"log"
+	"math"
 	"time"
 
 	"github.com/gopcua/opcua/debug"
@@ -49,10 +49,11 @@ func (c *Client) Subscribe(ctx context.Context, params *SubscriptionParameters, 
 
 	sub := &Subscription{
 		SubscriptionID:            res.SubscriptionID,
-		RevisedPublishingInterval: time.Duration(res.RevisedPublishingInterval) * time.Millisecond,
+		RevisedPublishingInterval: time.Duration(res.RevisedPublishingInterval * float64(time.Millisecond)),
 		RevisedLifetimeCount:      res.RevisedLifetimeCount,
 		RevisedMaxKeepAliveCount:  res.RevisedMaxKeepAliveCount,
 		Notifs:                    notifyCh,
+		done:                      make(chan struct{}),
 		items:                     make(map[uint32]*monitoredItem),
 		params:                    params,
 		nextSeq:                   1,
@@ -70,7 +71,12 @@ func (c *Client) Subscribe(ctx context.Context, params *SubscriptionParameters, 
 
 	c.subs[sub.SubscriptionID] = sub
 	c.updatePublishTimeout_NeedsSubMuxRLock()
-	c.resumeSubscriptions(ctx)
+	// The connection monitor controls publishing during subscription recovery.
+	c.publishMu.Lock()
+	if c.State() == Connected {
+		c.setPublishStateLocked(false)
+	}
+	c.publishMu.Unlock()
 	return sub, nil
 }
 
@@ -89,6 +95,8 @@ func (c *Client) SubscriptionIDs() []uint32 {
 // recreateSubscriptions creates new subscriptions
 // with the same parameters to replace the previous ones
 func (c *Client) recreateSubscription(ctx context.Context, id uint32) (uint32, error) {
+	c.deliveryMu.Lock()
+	defer c.deliveryMu.Unlock()
 	c.subMux.Lock()
 	defer c.subMux.Unlock()
 
@@ -117,6 +125,8 @@ func (c *Client) transferSubscriptions(ctx context.Context, ids []uint32) (*ua.T
 
 // republishSubscriptions sends republish requests for the given subscription id.
 func (c *Client) republishSubscription(ctx context.Context, id uint32, availableSeq []uint32) error {
+	c.deliveryMu.Lock()
+	defer c.deliveryMu.Unlock()
 	c.subMux.RLock()
 	sub := c.subs[id]
 	c.subMux.RUnlock()
@@ -126,102 +136,43 @@ func (c *Client) republishSubscription(ctx context.Context, id uint32, available
 	}
 
 	debug.Printf("republishing subscription %d", sub.SubscriptionID)
-	if err := c.sendRepublishRequests(ctx, sub, availableSeq); err != nil {
-		switch {
-		case errors.Is(err, ua.StatusBadSessionIDInvalid):
-			return nil
-		case errors.Is(err, ua.StatusBadSubscriptionIDInvalid):
-			// todo(fs): do we need to forget the subscription id in this case?
-			debug.Printf("republish failed since subscription %d is invalid", sub.SubscriptionID)
-			return errors.Errorf("republish failed since subscription %d is invalid", sub.SubscriptionID)
-		default:
-			return err
-		}
-	}
-	return nil
+	return c.sendRepublishRequests(ctx, sub, availableSeq)
 }
 
-// sendRepublishRequests sends republish requests for the given subscription
-// until it gets a BadMessageNotAvailable which implies that there are no
-// more messages to restore.
-func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, availableSeq []uint32) error {
-	// todo(fs): check if sub.nextSeq is in the available sequence numbers
-	// todo(fs): if not then we need to decide whether we fail b/c of data loss
-	// todo(fs): or whether we log it and continue.
-	if len(availableSeq) > 0 && !slices.Contains(availableSeq, sub.nextSeq) {
-		log.Printf("sub %d: next sequence number %d not in retransmission buffer %v", sub.SubscriptionID, sub.nextSeq, availableSeq)
+func (c *Client) sendRepublishRequests(ctx context.Context, sub *Subscription, available []uint32) error {
+	if len(available) > 0 {
+		var count uint32
+		for _, seq := range available {
+			if distance := sequenceDistance(sub.nextSeq, seq); seq != 0 && distance <= math.MaxInt32 {
+				if distance+1 > count {
+					count = distance + 1
+				}
+			}
+		}
+		if count > 0 {
+			return c.recoverGap(ctx, sub, count, available, c.republishMessage, true)
+		}
+		return nil
 	}
-
 	for {
-		req := &ua.RepublishRequest{
-			SubscriptionID:           sub.SubscriptionID,
-			RetransmitSequenceNumber: sub.nextSeq,
-		}
-
-		debug.Printf("Republishing subscription %d and sequence number %d",
-			req.SubscriptionID,
-			req.RetransmitSequenceNumber,
-		)
-
-		s := c.Session()
-		if s == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadSessionClosed
-		}
-
-		sc := c.SecureChannel()
-		if sc == nil {
-			debug.Printf("Republishing subscription %d aborted", req.SubscriptionID)
-			return ua.StatusBadNotConnected
-		}
-
-		debug.Printf("RepublishRequest: req=%s", debug.ToJSON(req))
-		var res *ua.RepublishResponse
-		err := sc.SendRequest(ctx, req, s.resp.AuthenticationToken, func(v interface{}) error {
-			return safeAssign(v, &res)
-		})
-		debug.Printf("RepublishResponse: res=%s err=%v", debug.ToJSON(res), err)
-
-		switch {
-		case err == ua.StatusBadMessageNotAvailable:
-			// No more message to restore
-			debug.Printf("Republishing subscription %d OK", req.SubscriptionID)
+		message, err := c.republishMessage(ctx, sub.SubscriptionID, sub.nextSeq)
+		if errors.Is(err, ua.StatusBadMessageNotAvailable) || (err == nil && message != nil && len(message.NotificationData) == 0) {
 			return nil
-
-		case err != nil:
-			debug.Printf("Republishing subscription %d failed: %v", req.SubscriptionID, err)
-			return err
-
-		default:
-			status := ua.StatusBad
-			if res != nil {
-				status = res.ResponseHeader.ServiceResult
-			}
-
-			if status != ua.StatusOK {
-				debug.Printf("Republishing subscription %d failed: %v", req.SubscriptionID, status)
-				return status
-			}
-			if res.NotificationMessage == nil {
-				return ua.StatusBadUnexpectedError
-			}
-			if len(res.NotificationMessage.NotificationData) == 0 {
-				return nil
-			}
-			notifyCtx, cancel := context.WithTimeout(ctx, c.cfg.sechan.RequestTimeout)
-			c.notifySubscription(notifyCtx, sub, res.NotificationMessage)
-			err := notifyCtx.Err()
-			cancel()
-			if err != nil {
-				return err
-			}
-			c.subMux.Lock()
-			c.handleNotification_NeedsSubMuxLock(ctx, sub, &ua.PublishResponse{
-				SubscriptionID:      req.SubscriptionID,
-				NotificationMessage: res.NotificationMessage,
-			})
-			c.subMux.Unlock()
 		}
+		if err == nil {
+			err = validateReplay(message, sub.nextSeq)
+		}
+		if err != nil {
+			debug.Printf("OPC UA Republish failed while restoring subscription %d at sequence %d: %v", sub.SubscriptionID, sub.nextSeq, err)
+			return err
+		}
+		notifyCtx, cancel := context.WithTimeout(ctx, c.cfg.sechan.RequestTimeout)
+		err = c.deliver(notifyCtx, sub, message, true)
+		cancel()
+		if err != nil {
+			return err
+		}
+		stats.Subscription().Add("RepublishedNotifications", 1)
 	}
 }
 
@@ -246,6 +197,10 @@ func (c *Client) forgetSubscription(ctx context.Context, id uint32) {
 }
 
 func (c *Client) forgetSubscription_NeedsSubMuxLock(ctx context.Context, id uint32) {
+	if sub := c.subs[id]; sub != nil && sub.done != nil {
+		close(sub.done)
+	}
+	c.dropAcks_NeedsSubMuxLock(id)
 	delete(c.subs, id)
 	c.updatePublishTimeout_NeedsSubMuxRLock()
 	stats.Subscription().Add("Count", -1)
@@ -255,6 +210,16 @@ func (c *Client) forgetSubscription_NeedsSubMuxLock(ctx context.Context, id uint
 		// todo(fs): consider running this as a go routine
 		c.pauseSubscriptions(ctx)
 	}
+}
+
+func (c *Client) dropAcks_NeedsSubMuxLock(id uint32) {
+	pending := c.pendingAcks[:0]
+	for _, ack := range c.pendingAcks {
+		if ack.SubscriptionID != id {
+			pending = append(pending, ack)
+		}
+	}
+	c.pendingAcks = pending
 }
 
 func (c *Client) updatePublishTimeout_NeedsSubMuxRLock() {
@@ -289,55 +254,6 @@ func (c *Client) notifyAllSubscriptionsOfError(ctx context.Context, err error) {
 	}
 }
 
-func (c *Client) notifySubscription(ctx context.Context, sub *Subscription, notif *ua.NotificationMessage) {
-	// todo(fs): response.Results contains the status codes of which messages were
-	// todo(fs): were successfully removed from the transmission queue on the server.
-	// todo(fs): The client sent the list of ids in the *previous* PublishRequest.
-	// todo(fs): If we want to handle them then we probably need to keep track
-	// todo(fs): of the message ids we have ack'ed.
-	// todo(fs): see discussion in https://github.com/gopcua/opcua/issues/337
-
-	if notif == nil {
-		sub.notify(ctx, &PublishNotificationData{
-			SubscriptionID: sub.SubscriptionID,
-			Error:          errors.Errorf("empty NotificationMessage"),
-		})
-		return
-	}
-
-	// Part 4, 7.21 NotificationMessage
-	for _, data := range notif.NotificationData {
-		// Part 4, 7.20 NotificationData parameters
-		if data == nil || data.Value == nil {
-			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
-				Error:          errors.Errorf("missing NotificationData parameter"),
-			})
-			continue
-		}
-
-		switch data.Value.(type) {
-		// Part 4, 7.20.2 DataChangeNotification parameter
-		// Part 4, 7.20.3 EventNotificationList parameter
-		// Part 4, 7.20.4 StatusChangeNotification parameter
-		case *ua.DataChangeNotification,
-			*ua.EventNotificationList,
-			*ua.StatusChangeNotification:
-			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
-				Value:          data.Value,
-			})
-
-		// Error
-		default:
-			sub.notify(ctx, &PublishNotificationData{
-				SubscriptionID: sub.SubscriptionID,
-				Error:          errors.Errorf("unknown NotificationData parameter: %T", data.Value),
-			})
-		}
-	}
-}
-
 func (c *Client) pauseSubscriptions(_ context.Context) {
 	c.setPublishState(true)
 }
@@ -348,9 +264,17 @@ func (c *Client) resumeSubscriptions(_ context.Context) {
 
 func (c *Client) setPublishState(paused bool) {
 	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	c.setPublishStateLocked(paused)
+}
+
+// setPublishStateLocked updates the loop and wakes it while publishMu is held.
+func (c *Client) setPublishStateLocked(paused bool) {
 	c.publishPaused = paused
+	if paused && c.publishCancel != nil {
+		c.publishCancel()
+	}
 	c.publishGeneration++
-	c.publishMu.Unlock()
 	select {
 	case c.publishWake <- struct{}{}:
 	default:
@@ -360,14 +284,19 @@ func (c *Client) setPublishState(paused bool) {
 // monitorSubscriptions sends publish requests and handles publish responses
 // for all active subscriptions.
 func (c *Client) monitorSubscriptions(ctx context.Context) {
+	defer c.resetPublishFailures()
 	dlog := debug.NewPrefixLogger("sub: ")
 	defer dlog.Print("done")
 
+	var lastResponse time.Time
+	var lastGeneration uint64
+	var lastSession *Session
 	for {
 		c.publishMu.Lock()
-		paused, generation := c.publishPaused, c.publishGeneration
-		c.publishMu.Unlock()
-		if paused {
+		if c.publishPaused {
+			c.publishMu.Unlock()
+			lastResponse = time.Time{}
+			c.resetPublishFailures()
 			select {
 			case <-ctx.Done():
 				return
@@ -375,41 +304,135 @@ func (c *Client) monitorSubscriptions(ctx context.Context) {
 				continue
 			}
 		}
-		select {
-		case <-ctx.Done():
-			dlog.Println("ctx.Done()")
-			return
+		generation := c.publishGeneration
+		session := c.Session()
+		requestCtx, cancel := context.WithCancel(ctx)
+		c.publishCancel = cancel
+		c.publishMu.Unlock()
 
-		default:
-			// send publish request and handle response
-			//
-			// publish() blocks until a PublishResponse
-			// is received or the context is cancelled.
-			if err := c.publish(ctx); err != nil {
-				dlog.Print("error: ", err.Error())
-				c.publishMu.Lock()
-				if c.publishGeneration == generation {
-					c.publishPaused = true
-					c.publishGeneration++
-				}
-				c.publishMu.Unlock()
+		if lastResponse.IsZero() || lastGeneration != generation || lastSession != session {
+			lastResponse = time.Now()
+			lastGeneration, lastSession = generation, session
+			c.resetPublishFailures()
+		}
+		deadline := lastResponse.Add(c.publishStallTimeout())
+		res, err := c.awaitPublishResponse(requestCtx, deadline, c.sendPublishRequest)
+		if err == errPublishStalled {
+			if c.markPublishStalled(session, generation) {
+				debug.Printf("OPC UA Publish stalled after %s without a response (auto reconnect: %t)", time.Since(lastResponse), c.cfg.sechan.AutoReconnect)
+			} else {
+				err = nil
+			}
+		} else if requestCtx.Err() == nil {
+			valid := err == nil && validPublishResponse(res)
+			err = c.handlePublishResult(requestCtx, ctx, res, err)
+			if valid {
+				// Time spent delivering or recovering a received response is
+				// local work. Start waiting for server progress again afterward.
+				lastResponse = time.Now()
 			}
 		}
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		c.publishMu.Lock()
+		c.publishCancel = nil
+		if err != nil && c.publishGeneration == generation {
+			dlog.Print("error: ", err.Error())
+			c.publishPaused = true
+			c.publishGeneration++
+		}
+		c.publishMu.Unlock()
 	}
 }
 
-// publish sends a publish request and handles the response.
-func (c *Client) publish(ctx context.Context) error {
+var errPublishStalled = errors.New("OPC UA Publish stalled")
+
+func (c *Client) resetPublishFailures() {
+	if c.publishTimeouts != 0 {
+		stats.Subscription().Add("ConsecutivePublishTimeouts", -c.publishTimeouts)
+		c.publishTimeouts = 0
+	}
+	c.publishFailures = 0
+}
+
+func (c *Client) publishFailure(err error) {
+	c.publishFailures++
+	if err == ua.StatusBadTimeout {
+		c.publishTimeouts++
+		stats.Subscription().Add("ConsecutivePublishTimeouts", 1)
+		stats.Subscription().Add("PublishTimeouts", 1)
+	}
+	if now := time.Now(); !now.Before(c.nextPublishWarn) {
+		c.nextPublishWarn = now.Add(time.Minute)
+		debug.Printf("OPC UA Publish failed after %d consecutive failures (timeout %s): %v", c.publishFailures, c.publishTimeout(), err)
+	}
+}
+
+func (c *Client) publishStallTimeout() time.Duration {
+	// The retry margin also covers the secure channel's response leniency.
+	const retryMargin = 10 * time.Second
+	const minimum = time.Minute
+	timeout := c.publishTimeout() + retryMargin
+	if timeout < minimum {
+		return minimum
+	}
+	return timeout
+}
+
+func (c *Client) awaitPublishResponse(ctx context.Context, deadline time.Time, send func(context.Context) (*ua.PublishResponse, error)) (*ua.PublishResponse, error) {
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	res, err := send(waitCtx)
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
+	switch err {
+	case ua.StatusBadTooManyPublishRequests:
+		c.publishFailure(err)
+		// Give the server's outstanding request time to complete.
+		if waitErr := waitForPublishRetry(waitCtx, time.Second); waitErr != nil {
+			err = waitErr
+		}
+	case ua.StatusBadTimeout:
+		c.publishFailure(err)
+	}
+	if err == context.DeadlineExceeded && waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		c.publishFailure(ua.StatusBadTimeout)
+		return res, errPublishStalled
+	}
+	return res, err
+}
+
+func (c *Client) markPublishStalled(session *Session, generation uint64) bool {
+	c.publishMu.Lock()
+	defer c.publishMu.Unlock()
+	if c.publishGeneration != generation || session == nil || c.Session() != session {
+		return false
+	}
+	c.stalledSession.Store(session)
+	if c.Session() != session {
+		c.stalledSession.CompareAndSwap(session, nil)
+		return false
+	}
+	c.reportPublishError(errPublishStalled)
+	return true
+}
+
+func (c *Client) reportPublishError(err error) {
+	select {
+	case c.sechanErr <- err:
+	default:
+	}
+}
+
+// handlePublishResult handles the response while the publish request context is active.
+func (c *Client) handlePublishResult(ctx, monitorCtx context.Context, res *ua.PublishResponse, err error) error {
 	dlog := debug.NewPrefixLogger("publish: ")
-
-	c.subMux.RLock()
-	dlog.Printf("pendingAcks=%s", debug.ToJSON(c.pendingAcks))
-	c.subMux.RUnlock()
-
-	// send the next publish request
-	// note that res contains data even if an error was returned
-	res, err := c.sendPublishRequest(ctx)
-	stats.RecordError(err)
+	if err != ua.StatusBadTimeout && err != ua.StatusBadTooManyPublishRequests {
+		c.resetPublishFailures()
+	}
 	switch {
 	case err == io.EOF:
 		dlog.Printf("eof: pausing publish loop")
@@ -432,33 +455,25 @@ func (c *Client) publish(ctx context.Context) error {
 		// todo(fs): lets log this here to see
 		dlog.Printf("error: this should only happen when ACK'ing results: %s", err)
 
-	case err == ua.StatusBadTooManyPublishRequests:
-		// todo(fs): we have sent too many publish requests
-		// todo(fs): we need to slow down
-		dlog.Printf("error: sleeping for one second: %s", err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
-		}
-
-	case err == ua.StatusBadTimeout:
-		// ignore and continue the loop
-		dlog.Printf("error: ignoring: %s", err)
+	case err == ua.StatusBadTimeout || err == ua.StatusBadTooManyPublishRequests:
+		return nil
 
 	case err == ua.StatusBadNoSubscription:
 		// All subscriptions have been deleted, but the publishing loop is still running
 		// We should pause publishing until a subscription has been created
 		dlog.Printf("error: no subscriptions but the publishing loop is still running: %s", err)
+		if len(c.SubscriptionIDs()) > 0 {
+			c.reportPublishError(ua.StatusBadSubscriptionIDInvalid)
+		}
 		return err
 
 	case err != nil && res != nil:
 		// irrecoverable error
 		// todo(fs): do we need to stop and forget the subscription?
 		if res.SubscriptionID == 0 {
-			c.notifyAllSubscriptionsOfError(ctx, err)
+			c.notifyAllSubscriptionsOfError(monitorCtx, err)
 		} else {
-			c.notifySubscriptionOfError(ctx, res.SubscriptionID, err)
+			c.notifySubscriptionOfError(monitorCtx, res.SubscriptionID, err)
 		}
 		dlog.Printf("error: %s", err)
 		return err
@@ -468,82 +483,47 @@ func (c *Client) publish(ctx context.Context) error {
 		return err
 
 	default:
-		c.subMux.Lock()
-		// handle pending acks for all subscriptions
-		c.handleAcks_NeedsSubMuxLock(res.Results)
-
-		sub, ok := c.subs[res.SubscriptionID]
-		if !ok {
-			c.subMux.Unlock()
-			// todo(fs): should we return an error here?
-			dlog.Printf("error: unknown subscription %d", res.SubscriptionID)
-			return nil
+		err := c.handlePublishResponse(ctx, res, c.republishMessage)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-
-		// handle the publish response for a specific subscription
-		c.handleNotification_NeedsSubMuxLock(ctx, sub, res)
-		c.subMux.Unlock()
-
-		c.notifySubscription(ctx, sub, res.NotificationMessage)
-		dlog.Printf("notif: %d", res.NotificationMessage.SequenceNumber)
+		if isRepublishConnectionError(err) {
+			c.reportPublishError(err)
+			return err
+		}
+		// If Republish timed out, the undelivered sequence remains pending.
+		// The next successful Publish response can supply its availability again.
 	}
-
 	return nil
 }
 
-func (c *Client) handleAcks_NeedsSubMuxLock(res []ua.StatusCode) {
-	dlog := debug.NewPrefixLogger("publish: ")
-
-	// we assume that the number of results in the response match
-	// the number of pending acks from the previous PublishRequest.
-	if len(c.pendingAcks) != len(res) {
-		dlog.Printf("error: got %d results for pending ACKs but want %d", len(res), len(c.pendingAcks))
-		c.pendingAcks = []*ua.SubscriptionAcknowledgement{}
-	}
-
-	// find the messages which we have received but which we have not acked.
-	var notAcked []*ua.SubscriptionAcknowledgement
-	for i, ack := range c.pendingAcks {
-		err := res[i]
-		switch err {
-		case ua.StatusOK:
-			// message ack'ed
-		case ua.StatusBadSubscriptionIDInvalid:
-			// old subscription id -> skip
-			dlog.Printf("error: subscription id invalid. skipping: %s", err)
-		case ua.StatusBadSequenceNumberUnknown:
-			// server does not have the message in its retransmission queue anymore
-			dlog.Printf("error: notif %d/%d not on server anymore: %s", ack.SubscriptionID, ack.SequenceNumber, err)
-		default:
-			// otherwise, we try to ack again
-			notAcked = append(notAcked, ack)
-			dlog.Printf("retrying to ACK notif %d/%d: %s", ack.SubscriptionID, ack.SequenceNumber, err)
-		}
-	}
-	c.pendingAcks = notAcked
-	dlog.Printf("notAcked=%v", notAcked)
-}
-
-func (c *Client) handleNotification_NeedsSubMuxLock(ctx context.Context, sub *Subscription, res *ua.PublishResponse) {
-	dlog := debug.NewPrefixLogger("publish: sub %d: ", res.SubscriptionID)
-
-	// keep-alive message
-	if len(res.NotificationMessage.NotificationData) == 0 {
-		// todo(fs): do we care about the next sequence number?
-		sub.nextSeq = res.NotificationMessage.SequenceNumber
+func (c *Client) handleAcks(sent []*ua.SubscriptionAcknowledgement, results []ua.StatusCode) {
+	if len(sent) == 0 {
 		return
 	}
-
-	if res.NotificationMessage.SequenceNumber != sub.nextSeq {
-		dlog.Printf("error: got notif %d but was expecting notif %d. Data loss?", res.NotificationMessage.SequenceNumber, sub.nextSeq)
+	c.subMux.Lock()
+	defer c.subMux.Unlock()
+	confirmed := make(map[*ua.SubscriptionAcknowledgement]struct{}, len(sent))
+	for index, ack := range sent {
+		if len(results) == 0 {
+			confirmed[ack] = struct{}{}
+			continue
+		}
+		if index >= len(results) {
+			break
+		}
+		switch results[index] {
+		case ua.StatusOK, ua.StatusGoodRetransmissionQueueNotSupported, ua.StatusBadSubscriptionIDInvalid, ua.StatusBadSequenceNumberUnknown:
+			confirmed[ack] = struct{}{}
+		}
 	}
-
-	sub.lastSeq = res.NotificationMessage.SequenceNumber
-	sub.nextSeq = sub.lastSeq + 1
-	c.pendingAcks = append(c.pendingAcks, &ua.SubscriptionAcknowledgement{
-		SubscriptionID: res.SubscriptionID,
-		SequenceNumber: res.NotificationMessage.SequenceNumber,
-	})
+	pending := c.pendingAcks[:0]
+	for _, ack := range c.pendingAcks {
+		if _, done := confirmed[ack]; !done {
+			pending = append(pending, ack)
+		}
+	}
+	c.pendingAcks = pending
 }
 
 func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, error) {
@@ -551,7 +531,7 @@ func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, e
 
 	c.subMux.RLock()
 	req := &ua.PublishRequest{
-		SubscriptionAcknowledgements: c.pendingAcks,
+		SubscriptionAcknowledgements: slices.Clone(c.pendingAcks),
 	}
 	if req.SubscriptionAcknowledgements == nil {
 		req.SubscriptionAcknowledgements = []*ua.SubscriptionAcknowledgement{}
@@ -564,6 +544,9 @@ func (c *Client) sendPublishRequest(ctx context.Context) (*ua.PublishResponse, e
 		return safeAssign(v, &res)
 	})
 	stats.RecordError(err)
+	if err == nil && res != nil && ctx.Err() == nil {
+		c.handleAcks(req.SubscriptionAcknowledgements, res.Results)
+	}
 	dlog.Printf("PublishResponse: %s", debug.ToJSON(res))
 	return res, err
 }

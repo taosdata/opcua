@@ -18,6 +18,7 @@ import (
 
 	"github.com/gopcua/opcua/debug"
 	"github.com/gopcua/opcua/errors"
+	"github.com/gopcua/opcua/stats"
 	"github.com/gopcua/opcua/ua"
 	"github.com/gopcua/opcua/uacp"
 	"github.com/gopcua/opcua/uapolicy"
@@ -173,6 +174,7 @@ func (s *SecureChannel) getActiveChannelInstance() (*channelInstance, error) {
 }
 
 func (s *SecureChannel) dispatcher() {
+	var nextLateWarning time.Time
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -208,6 +210,13 @@ func (s *SecureChannel) dispatcher() {
 			ch, ok := s.popHandler(resp.ReqID)
 
 			if !ok {
+				if publish, late := resp.V.(*ua.PublishResponse); late && publish != nil {
+					stats.Subscription().Add("LatePublishResponses", 1)
+					if now := s.timeNow(); !now.Before(nextLateWarning) {
+						nextLateWarning = now.Add(time.Minute)
+						debug.Printf("OPC UA Publish response arrived after the client stopped waiting for request %d for subscription %d.", resp.ReqID, publish.SubscriptionID)
+					}
+				}
 				debug.Printf("uasc %d/%d: no handler for %T", s.c.ID(), resp.ReqID, resp.V)
 				continue
 			}
@@ -800,10 +809,18 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 	authToken *ua.NodeID,
 	respRequired bool,
 	timeout time.Duration,
-) (<-chan *response, error) {
+) (_ <-chan *response, sendErr error) {
 
 	instance.Lock()
 	defer instance.Unlock()
+
+	previousSequence := instance.sequenceNumber
+	writeStarted := false
+	defer func() {
+		if sendErr != nil && !writeStarted {
+			instance.sequenceNumber = previousSequence
+		}
+	}()
 
 	m, err := instance.newRequestMessage(req, reqID, authToken, timeout)
 	if err != nil {
@@ -825,6 +842,11 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 
 		s.handlers[reqID] = resp
 		s.handlersMu.Unlock()
+		defer func() {
+			if sendErr != nil {
+				s.popHandler(reqID)
+			}
+		}()
 	}
 
 	chunks, err := m.EncodeChunks(instance.maxBodySize)
@@ -848,7 +870,8 @@ func (s *SecureChannel) sendAsyncWithTimeout(
 			return nil, err
 		}
 
-		// send the message
+		// Write can send part of the chunk before returning an error.
+		writeStarted = true
 		var n int
 		if n, err = s.c.Write(chunk); err != nil {
 			return nil, err
